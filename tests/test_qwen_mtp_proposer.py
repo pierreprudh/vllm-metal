@@ -165,15 +165,26 @@ def _proposer(*, merge_verify_windows: bool = True, runner_groups=(0,)):
     return proposer, drafter, controller, storage
 
 
-def _request(token_ids, blocks, *, max_tokens=None, structured=False):
+def _request(
+    token_ids,
+    blocks,
+    *,
+    max_tokens=None,
+    structured=False,
+    min_tokens=0,
+    stop_token_ids=(),
+    generated_tokens=0,
+):
     """Request state: committed tokens so far and their block table."""
     return SimpleNamespace(
         token_ids=list(token_ids),
         block_ids=[list(blocks)],
-        generated_tokens=0,
+        generated_tokens=generated_tokens,
         sampling_params=SimpleNamespace(
             max_tokens=max_tokens,
             structured_outputs=object() if structured else None,
+            min_tokens=min_tokens,
+            all_stop_token_ids=set(stop_token_ids),
         ),
     )
 
@@ -416,6 +427,31 @@ def test_request_ineligible_at_admission_drafts_once_eligible():
     )
     drafts, _, _ = _reference(drafter, [*PROMPT, 11, 17], hidden)
     assert _drafts_of(out) == {"r": drafts}
+
+
+def test_min_tokens_masks_stop_tokens_in_drafts() -> None:
+    """Below min_tokens the drafter masks stop tokens like the sampler does,
+    so verification never has to reject a stop token the target suppressed."""
+    proposer, drafter, _, _ = _proposer()
+    # Fixed head: stop token 5 always wins, token 7 is the runner-up.
+    preferred = mx.array([0.0] * 5 + [10.0, 0.0, 5.0] + [0.0] * (VOCAB - 8))
+    object.__setattr__(
+        drafter,
+        "_lm_head_fn",
+        lambda h: mx.broadcast_to(preferred, (h.shape[0], VOCAB)),
+    )
+    state = _request(PROMPT + [11], [3, 12], min_tokens=2, stop_token_ids=(5,))
+    states = {"r": state}
+    hidden = _hidden(21, seed=7)
+
+    out = proposer.propose(
+        _ctx(states=states, decodes=[("r", 20, (), [17])], hidden_rows=hidden[20:21])
+    )
+
+    # generated_tokens=0: draft steps 1-2 land at output indexes 0-1, below
+    # min_tokens=2, so stop token 5 is masked and 7 is drafted; step 3 lands
+    # at index 2 and drafts the unmasked winner 5.
+    assert _drafts_of(out) == {"r": [7, 7, 5]}
 
 
 @pytest.mark.parametrize(

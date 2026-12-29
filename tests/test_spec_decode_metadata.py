@@ -28,15 +28,19 @@ def _request_state(
     max_tokens: int | None = 16,
     generated_tokens: int = 1,
     stop_token_ids: list[int] | None = None,
+    min_tokens: int = 0,
+    eos_token_id: int | None = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
-        sampling_params=SamplingParams(
-            temperature=temperature,
-            max_tokens=max_tokens,
-            stop_token_ids=stop_token_ids,
-        ),
-        generated_tokens=generated_tokens,
+    params = SamplingParams(
+        temperature=temperature,
+        max_tokens=max_tokens,
+        stop_token_ids=stop_token_ids,
+        min_tokens=min_tokens,
     )
+    if eos_token_id is not None:
+        # The engine adds eos to the stop set through the generation config.
+        params.update_from_generation_config({}, eos_token_id=eos_token_id)
+    return SimpleNamespace(sampling_params=params, generated_tokens=generated_tokens)
 
 
 def _scheduler_output(
@@ -193,26 +197,21 @@ class TestSpecDecodePolicy:
             SpeculativeDecodeController().can_draft_greedy("r0", state, [1]) is eligible
         )
 
-    @pytest.mark.parametrize(
-        "params",
-        [
-            SamplingParams(temperature=0.0, logit_bias={1: 5.0}),
-            SamplingParams(temperature=0.0, min_tokens=2),
-        ],
-        ids=["logit-bias", "min-tokens"],
-    )
-    def test_logits_processor_controls_are_not_drafted(
-        self, params: SamplingParams
-    ) -> None:
-        state = SimpleNamespace(sampling_params=params, generated_tokens=1)
+    def test_logits_processor_controls_are_not_drafted(self) -> None:
+        state = SimpleNamespace(
+            sampling_params=SamplingParams(temperature=0.0, logit_bias={1: 5.0}),
+            generated_tokens=1,
+        )
         assert not SpeculativeDecodeController().can_draft_greedy("r0", state, [1])
 
-    def test_min_tokens_request_is_drafted_once_reached(self) -> None:
+    def test_min_tokens_request_is_draft_eligible_before_the_minimum(self) -> None:
+        """min_tokens no longer blocks drafting: verify_greedy replicates the
+        processor's stop-token masking, so drafting below the minimum is exact."""
         params = SamplingParams(temperature=0.0, min_tokens=2)
         controller = SpeculativeDecodeController()
         pending = SimpleNamespace(sampling_params=params, generated_tokens=1)
         reached = SimpleNamespace(sampling_params=params, generated_tokens=2)
-        assert not controller.can_draft_greedy("r0", pending, [1])
+        assert controller.can_draft_greedy("r0", pending, [1])
         assert controller.can_draft_greedy("r0", reached, [1])
 
     @pytest.mark.parametrize(
@@ -540,6 +539,99 @@ class TestVerifyGreedySpecDecode:
                 [("r0", _request_state(temperature=0.7))],
                 (segment,),
             )
+
+    def test_min_tokens_masks_stop_tokens_until_the_minimum(self) -> None:
+        """Below min_tokens the sampler suppresses stop tokens, so verification
+        reads the same masked logits: pending rows never emit a stop token,
+        and masking stops once the minimum is reached (the bonus row here)."""
+        segment = PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(6, 7, 8),
+            start_row=0,
+            num_query_tokens=3,
+            draft_token_ids=(7, 8),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        # Rows yield output tokens at indexes 1, 2, 3 (generated_tokens=1);
+        # min_tokens=3 masks stop token 2 on the first two rows only.
+        logits = mx.array(
+            [
+                [
+                    [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ]
+            ]
+        )
+        state = _request_state(generated_tokens=1, min_tokens=3, eos_token_id=2)
+
+        output = SpeculativeDecodeController().verify_greedy(
+            logits, [("r0", state)], (segment,)
+        )
+
+        # Row 0: stop token masked, argmax 7 accepts draft 7; row 1: masked
+        # argmax 8 accepts draft 8; the bonus row is past the minimum, so the
+        # stop token 2 is emitted there.
+        assert output == [[7, 8, 2]]
+
+    def test_min_tokens_rejects_a_drafted_stop_token(self) -> None:
+        """A stop token drafted below min_tokens is rejected and replaced by
+        the masked argmax — the correction, never the stop token, is emitted."""
+        segment = PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(6, 2),
+            start_row=0,
+            num_query_tokens=2,
+            draft_token_ids=(2,),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        logits = mx.array(
+            [
+                [
+                    [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ]
+            ]
+        )
+        state = _request_state(generated_tokens=1, min_tokens=3, eos_token_id=2)
+
+        output = SpeculativeDecodeController().verify_greedy(
+            logits, [("r0", state)], (segment,)
+        )
+
+        assert output == [[7]]
+
+    def test_min_tokens_masks_stop_token_ids_not_just_eos(self) -> None:
+        """The processor masks all_stop_token_ids, stop_token_ids included."""
+        segment = PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(6, 7),
+            start_row=0,
+            num_query_tokens=2,
+            draft_token_ids=(7,),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        # generated_tokens=0, min_tokens=2: both rows (output indexes 0, 1)
+        # are pending, so stop token 5 is masked on each.
+        logits = mx.array(
+            [
+                [
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ]
+            ]
+        )
+        state = _request_state(generated_tokens=0, min_tokens=2, stop_token_ids=[5])
+
+        output = SpeculativeDecodeController().verify_greedy(
+            logits, [("r0", state)], (segment,)
+        )
+
+        # Row 0: masked argmax 7 accepts the draft; bonus row 1: masked argmax 9.
+        assert output == [[7, 9]]
 
 
 class TestSchedulerPaddedDrafts:

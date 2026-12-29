@@ -311,8 +311,17 @@ class QwenMTPProposer:
         drafter = self._drafter
         return drafter._input_embed(tokens) * drafter._input_embed_scale
 
-    def _greedy(self, hidden: mx.array) -> mx.array:
-        return mx.argmax(self._drafter._lm_head_fn(hidden), axis=-1).astype(mx.int32)
+    def _greedy(
+        self, hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+    ) -> mx.array:
+        logits = self._drafter._lm_head_fn(hidden)
+        if mask:
+            # Below min_tokens the sampler suppresses stop tokens; draft the
+            # same way so verification never rejects a stop token the target
+            # would not have emitted.
+            for row, stop_ids in mask:
+                logits[row, stop_ids] = -float("inf")
+        return mx.argmax(logits, axis=-1).astype(mx.int32)
 
     def _forward(
         self,
@@ -359,6 +368,21 @@ class QwenMTPProposer:
             ctx.prefill_result_modes,
             ctx.request_states,
         )
+        # Requests still below min_tokens: the sampler suppresses their stop
+        # tokens, so the drafter masks them too. Verification masks them as
+        # well (see _mask_pending_min_tokens); this only saves rejections.
+        # Values are (min_tokens, stop ids, output count at propose time,
+        # which already includes this step's sampled tokens).
+        pending_stop: dict[str, tuple[int, list[int], int]] = {}
+        for req_id, state in eligible:
+            min_tokens = state.sampling_params.min_tokens or 0
+            stop_ids = sorted(state.sampling_params.all_stop_token_ids)
+            if min_tokens > 0 and stop_ids:
+                pending_stop[req_id] = (
+                    min_tokens,
+                    stop_ids,
+                    state.generated_tokens,
+                )
         plans: list[tuple[str, int, int, list[int], int]] = []
         for req_id, state in eligible:
             seed = seeds.get(req_id)
@@ -379,7 +403,25 @@ class QwenMTPProposer:
             ingested, mx.array([row for _, row, _, _, _ in plans], mx.int32), axis=0
         )
         active = list(range(len(plans)))
-        step_tokens = self._greedy(hidden)
+
+        def stop_mask(draft_step: int) -> list[tuple[int, list[int]]]:
+            """Rows whose draft token is still below ``min_tokens``.
+
+            Draft step ``draft_step`` (1-based) lands at output index
+            ``generated + draft_step - 1``; while that index is below the
+            request's ``min_tokens`` its stop tokens stay masked.
+            """
+            masked = []
+            for j, i in enumerate(active):
+                info = pending_stop.get(plans[i][0])
+                if info is None:
+                    continue
+                min_tokens, stop_ids, generated = info
+                if generated + draft_step - 1 < min_tokens:
+                    masked.append((j, stop_ids))
+            return masked
+
+        step_tokens = self._greedy(hidden, stop_mask(1))
         # (plan indices, their tokens) per draft step.
         columns: list[tuple[list[int], mx.array]] = [(active, step_tokens)]
         for step in range(1, max(k for *_, k in plans)):
@@ -399,7 +441,7 @@ class QwenMTPProposer:
                 [(plans[i][3], plans[i][2] + step, 1) for i in active],
                 [],
             )
-            step_tokens = self._greedy(hidden)
+            step_tokens = self._greedy(hidden, stop_mask(step + 1))
             columns.append((active, step_tokens))
 
         drafts: dict[str, list[mx.array]] = {plan[0]: [] for plan in plans}

@@ -250,7 +250,11 @@ class SpeculativeDecodeController:
         num_decode_rows = max(
             segment.start_row + segment.num_query_tokens for segment in decode_segments
         )
-        target_tokens = mx.argmax(logits[0, :num_decode_rows, :], axis=-1)
+        # A fresh slice: the masking below must not touch the logits the
+        # sampler reads for the batch's non-draft rows.
+        rows_logits = logits[0, :num_decode_rows, :]
+        self._mask_pending_min_tokens(rows_logits, decode_reqs, decode_segments)
+        target_tokens = mx.argmax(rows_logits, axis=-1)
         mx.eval(target_tokens)
         flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
 
@@ -277,6 +281,33 @@ class SpeculativeDecodeController:
             sampled_token_ids.append(output_ids)
 
         return sampled_token_ids
+
+    @staticmethod
+    def _mask_pending_min_tokens(
+        rows_logits: mx.array,
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_segments: Sequence[PagedDecodeSegment],
+    ) -> None:
+        """Replicate the min-tokens logits processor on the verify rows.
+
+        While a request has generated fewer than ``min_tokens`` tokens, the
+        sampler masks its stop tokens to -inf — a masking that is not
+        argmax-invariant — so greedy verification must read the same masked
+        logits, or it would accept (or emit as correction or bonus) a stop
+        token the sampler would have suppressed. Row ``j`` of a segment
+        yields the output token at index ``generated_tokens + j`` (the
+        output count still excludes this step's tokens at verify time), so
+        the row is masked while that index is below ``min_tokens``.
+        """
+        for (_, state), segment in zip(decode_reqs, decode_segments, strict=True):
+            min_tokens = state.sampling_params.min_tokens or 0
+            stop_ids = sorted(state.sampling_params.all_stop_token_ids)
+            if min_tokens <= 0 or not stop_ids:
+                continue
+            base = state.generated_tokens
+            for j in range(segment.num_query_tokens):
+                if base + j < min_tokens:
+                    rows_logits[segment.start_row + j, stop_ids] = -float("inf")
 
     def build_gemma4_mtp_draft_seeds(
         self,
@@ -341,7 +372,12 @@ class SpeculativeDecodeController:
         request_state: _SpecDecodeRequestStateLike,
         sampled_ids: Sequence[int],
     ) -> bool:
-        """Whether a request may be drafted under greedy-only spec decode."""
+        """Whether a request may be drafted under greedy-only spec decode.
+
+        ``min_tokens`` does not block drafting: :meth:`verify_greedy`
+        replicates the min-tokens processor's stop-token masking on the
+        verify rows, so drafting below the minimum stays exact.
+        """
         # Sampling updates the output count before the scheduler retires a request.
         sampling_params = request_state.sampling_params
         max_tokens = sampling_params.max_tokens
@@ -427,14 +463,12 @@ class SpeculativeDecodeController:
                 or bool(sampling_params.allowed_token_ids)
                 or bool(sampling_params.bad_words_token_ids)
                 or bool(sampling_params.logit_bias)
-                or request_state.generated_tokens < sampling_params.min_tokens
             )
             if unsupported:
                 raise NotImplementedError(
                     "Speculative decode verification on Metal currently "
                     "supports greedy sampling only (temperature=0, no "
-                    "penalties, constraints, logprobs, or logit_bias, and "
-                    "not before a request reaches min_tokens)."
+                    "penalties, constraints, logprobs, or logit_bias)."
                 )
 
 
