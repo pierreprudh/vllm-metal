@@ -26,6 +26,11 @@ ones. The target samples every drafted position and keeps the drafts it matches,
 so speculation does not change the output distribution beyond floating-point
 rounding. Higher temperatures accept fewer drafts.
 
+Requests can draft before reaching `min_tokens`, even when it equals `max_tokens`.
+The verifier suppresses stop tokens at each position below the minimum, including
+the bonus token. If a structured output grammar permits only stop tokens, the
+verifier keeps those choices available, just as the regular sampler does.
+
 These methods currently have these Metal-specific constraints:
 
 - Requests with penalties, token constraints or sample logprobs run without

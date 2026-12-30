@@ -49,7 +49,11 @@ class TargetDependentARAdapter(Protocol):
 
     def forward_step(self, tokens: mx.array, hidden: mx.array) -> mx.array: ...
 
-    def sample_greedy(self, logits_hidden: mx.array) -> mx.array: ...
+    def sample_greedy(
+        self, logits_hidden: mx.array, mask: list[tuple[int, list[int]]] | None = None
+    ) -> mx.array:
+        """Greedy draft tokens; ``mask`` lists (row, stop token ids) to censor."""
+        ...
 
     def profile_warmup(self, tokens: mx.array, max_num_seqs: int) -> None: ...
 
@@ -258,6 +262,7 @@ class TargetDependentARProposer:
             return None
 
         eligible = self._controller.draft_eligible_requests(ctx)
+        pending_stop: dict[int, tuple[int, list[int]]] = {}
         plans: list[_DraftPlan] = []
         for req_id, state in eligible:
             # Grammar-constrained requests stay on the target's sampler.
@@ -266,6 +271,13 @@ class TargetDependentARProposer:
             seed_row, position, blocks = seeds[req_id]
             k = self._draft_length(req_id, state, position, len(blocks), ctx)
             if k > 0:
+                params = state.sampling_params
+                remaining = params.min_tokens - state.generated_tokens
+                if remaining > 0 and params.all_stop_token_ids:
+                    pending_stop[len(plans)] = (
+                        remaining,
+                        sorted(params.all_stop_token_ids),
+                    )
                 plans.append(_DraftPlan(req_id, seed_row, position, blocks, k))
         if not plans:
             mx.async_eval(*buffers)
@@ -276,11 +288,22 @@ class TargetDependentARProposer:
             seed_rows[i] == seed_rows[0] + i for i in range(1, len(seed_rows))
         )
         step_hidden = _gather_rows(draft_hidden, seed_rows, contiguous=seed_contiguous)
-        step_tokens = self._adapter.sample_greedy(step_hidden)
         max_k = max(plan.k for plan in plans)
         min_k = min(plan.k for plan in plans)
         num_plans = len(plans)
         active = list(range(num_plans))
+
+        def stop_mask(draft_step: int) -> list[tuple[int, list[int]]] | None:
+            # Active rows are repacked as shorter draft plans finish.
+            if not pending_stop:
+                return None
+            return [
+                (row, pending_stop[i][1])
+                for row, i in enumerate(active)
+                if i in pending_stop and draft_step < pending_stop[i][0]
+            ]
+
+        step_tokens = self._adapter.sample_greedy(step_hidden, stop_mask(0))
         columns: list[mx.array] = [step_tokens]
         for step in range(1, max_k):
             keep = [j for j, i in enumerate(active) if plans[i].k > step]
@@ -295,7 +318,7 @@ class TargetDependentARProposer:
                 [(plans[i].blocks, plans[i].position + step, 1) for i in active],
                 [],
             )
-            step_tokens = self._adapter.sample_greedy(step_hidden)
+            step_tokens = self._adapter.sample_greedy(step_hidden, stop_mask(step))
             if len(active) == num_plans:
                 columns.append(step_tokens)
             else:
